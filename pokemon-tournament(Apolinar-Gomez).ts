@@ -269,7 +269,9 @@ class BattleSimulator {
   private speedComparator: Comparator<Pokemon>;
 
   constructor() {
-    this.speedComparator = new Comparator(comparePokemonByStat('speed'));
+    this.speedComparator = new Comparator<Pokemon>(
+      comparePokemonByStat('speed')
+    );
   }
 
   private calculateDamage(attacker: Pokemon, defender: Pokemon): number {
@@ -282,42 +284,37 @@ class BattleSimulator {
     const first = this.speedComparator.max(p1, p2);
     const second = first === p1 ? p2 : p1;
 
-    let firstHp = first.hp;
-    let secondHp = second.hp;
+    // Cada combatiente conserva juntos su Pokémon y su HP durante la batalla.
+    // No se modifican las estadísticas base guardadas en la caché.
+    let attacker = { pokemon: first, hp: first.hp };
+    let defender = { pokemon: second, hp: second.hp };
     const maxRounds = 50;
     let rounds = 0;
 
-    for (let round = 1; round <= maxRounds; round++) {
-      rounds = round;
+    while (rounds < maxRounds && attacker.hp > 0 && defender.hp > 0) {
+      const damage = this.calculateDamage(attacker.pokemon, defender.pokemon);
+      defender.hp -= damage;
+      rounds++;
 
-      secondHp -= this.calculateDamage(first, second);
-      if (secondHp <= 0) {
-        return {
-          winner: first,
-          loser: second,
-          rounds,
-          summary: `${first.name} venció a ${second.name} en ${rounds} rondas`,
-        };
+      if (defender.hp <= 0) {
+        break;
       }
 
-      firstHp -= this.calculateDamage(second, first);
-      if (firstHp <= 0) {
-        return {
-          winner: second,
-          loser: first,
-          rounds,
-          summary: `${second.name} venció a ${first.name} en ${rounds} rondas`,
-        };
-      }
+      // Se intercambian los objetos completos: el HP sigue a su Pokémon.
+      [attacker, defender] = [defender, attacker];
     }
 
-    const winner = firstHp >= secondHp ? first : second;
-    const loser = winner === first ? second : first;
+    // Con el límite de 50 turnos, un empate exacto favorece a quien inició.
+    const winner = attacker.hp >= defender.hp ? attacker : defender;
+    const loser = winner === attacker ? defender : attacker;
+    const turnsText = rounds === 1 ? 'turno' : 'turnos';
+    const decision = loser.hp > 0 ? ' por HP restante' : '';
+
     return {
-      winner,
-      loser,
+      winner: winner.pokemon,
+      loser: loser.pokemon,
       rounds,
-      summary: `${winner.name} venció a ${loser.name} por decisión en ${rounds} rondas`,
+      summary: `${winner.pokemon.name} venció a ${loser.pokemon.name}${decision} en ${rounds} ${turnsText}`,
     };
   }
 }
@@ -383,35 +380,56 @@ class Tournament {
 }
 
 async function main(): Promise<void> {
-  const sampleIds = [1, 4, 7, 25];
+  try {
+    console.log('=== EXPERIMENTO 1: SECUENCIAL VS. CONCURRENTE ===');
+    const sampleIds = [1, 4, 7, 25];
 
-  console.log('--- 1. Carga secuencial vs concurrente ---');
-  console.time('Secuencial');
-  for (const id of sampleIds) {
-    await fetchPokemon(id);
+    console.time('Carga secuencial');
+    for (const id of sampleIds) {
+      await fetchPokemon(id);
+    }
+    console.timeEnd('Carga secuencial');
+
+    console.time('Carga concurrente');
+    await fetchMultiplePokemon(sampleIds);
+    console.timeEnd('Carga concurrente');
+
+    console.log('\n=== EXPERIMENTO 2: DEDUPLICACIÓN Y CACHÉ ===');
+    const service = new PokemonService();
+
+    // Las cinco solicitudes comparten tres peticiones: 1, 25 y 4.
+    console.time('Lote con claves repetidas');
+    await service.getBatch([1, 25, 1, 4, 25]);
+    console.timeEnd('Lote con claves repetidas');
+
+    // El ID 25 ya se resolvió, así que su nombre también está en caché.
+    await service.getPokemon('Pikachu');
+    console.log('Estadísticas tras Experimento 2:', service.getCacheStats());
+
+    console.log('\n=== EXPERIMENTO 3: TORNEO 1 (CACHÉ PARCIAL) ===');
+    const simulator = new BattleSimulator();
+    const tournament = new Tournament(service, simulator);
+    const pokemonIdsWithInvalid: (string | number)[] = [
+      1, 4, 7, 25, 'no-existe-99999', 6, 9, 94, 130,
+    ];
+
+    console.time('Torneo 1 (caché fría/parcial)');
+    const champion1 = await tournament.runTournament(pokemonIdsWithInvalid);
+    console.timeEnd('Torneo 1 (caché fría/parcial)');
+    console.log('\nEstadísticas del campeón:', champion1);
+    console.log('Estadísticas de caché tras Torneo 1:', service.getCacheStats());
+
+    console.log('\n=== EXPERIMENTO 4: TORNEO 2 (CACHÉ CALIENTE) ===');
+    const validIds: (string | number)[] = [1, 4, 7, 25, 6, 9, 94, 130];
+
+    console.time('Torneo 2 (caché caliente)');
+    await tournament.runTournament(validIds);
+    console.timeEnd('Torneo 2 (caché caliente)');
+    console.log('Estadísticas finales de caché:', service.getCacheStats());
+  } catch (error) {
+    console.error('Error en la ejecución:', error);
   }
-  console.timeEnd('Secuencial');
-
-  console.time('Concurrente');
-  await fetchMultiplePokemon(sampleIds);
-  console.timeEnd('Concurrente');
-
-  console.log('\n--- 2. Deduplicación en vuelo y caché ---');
-  const service = new PokemonService();
-  console.time('Primera llamada (con duplicados)');
-  await service.getBatch([25, '25', 'Pikachu']);
-  console.timeEnd('Primera llamada (con duplicados)');
-
-  console.time('Segunda llamada (caché caliente)');
-  await service.getBatch([25, '25', 'pikachu']);
-  console.timeEnd('Segunda llamada (caché caliente)');
-  console.log('Estadísticas de caché:', service.getCacheStats());
-
-  console.log('\n--- 3. Torneo completo ---');
-  const tournament = new Tournament(service);
-  await tournament.runTournament([1, 4, 7, 25, 6, 9, 94, 149]);
-  console.log('Estadísticas finales de caché:', service.getCacheStats());
 }
 
-main().catch(console.error);
-export {}
+main();
+export {};
